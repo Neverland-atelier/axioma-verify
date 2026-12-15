@@ -1,0 +1,33 @@
+name: 'Axioma Neuro-Symbolic Formal Verifier'
+description: 'Formally prove zero-division bugs, unreachable branches, and @ensures contract violations in Python using AST & Z3 SMT.'
+author: 'Neverland-atelier'
+branding:
+  icon: 'shield'
+  color: 'purple'
+
+inputs:
+  target-path:
+    description: 'Path to the Python file or directory to formally verify'
+    required: true
+    default: 'examples/verified_safe_code.py'
+
+outputs:
+  verification-status:
+    description: 'VERIFIED_SAFE or FAILED'
+    value: ${{ steps.run-axioma.outputs.status }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Install Z3 & Axioma dependencies
+      shell: bash
+      run: pip install -r ${{ github.action_path }}/requirements.txt
+    - name: Execute Z3 Formal Verification
+      id: run-axioma
+      shell: bash
+      run: |
+        PYTHONPATH=${{ github.action_path }}/src python -m axioma.cli "${{ inputs.target-path }}"
