@@ -103,9 +103,13 @@ jobs:
                       f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
                       for b in vulns
                   )
+                  by_line = {}
+                  for b in vulns:
+                      if b.get("suggested_fix"):
+                          by_line.setdefault(b["line_number"], []).append(b["suggested_fix"])
                   patches = "\n\n".join(
-                      f"**Línea {b['line_number']} (`{b['bug_type']}`):**\n```python\n{b['suggested_fix']}\n```"
-                      for b in vulns if b.get("suggested_fix")
+                      f"**Bloque unificado antes de la línea {ln}:**\n```python\n" + "\n".join(fixes) + "\n```"
+                      for ln, fixes in sorted(by_line.items())
                   )
                   msg = (
                       "### 🚨 Reporte de Auditoría Formal AXIOMA — VULNERABILIDADES DEMOSTRADAS\n\n"

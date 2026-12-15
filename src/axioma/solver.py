@@ -15,7 +15,7 @@ class VerificationBug:
         return asdict(self)
 
 class SymbolicSolver:
-    """Translates symbolic expressions into Z3 constraints to formally prove bugs and synthesize guards."""
+    """Translates symbolic expressions into Z3 constraints with proof obligation isolation."""
 
     def __init__(self) -> None:
         self.solver = z3.Solver()
@@ -39,6 +39,29 @@ class SymbolicSolver:
                     if z3.is_int_value(evaluated):
                         state[local_name] = evaluated.as_long()
         return state
+
+    def _simplify_violation_guard(
+        self,
+        path_conditions: List[z3.BoolRef],
+        violation_cond: z3.BoolRef,
+        fallback_code: str,
+    ) -> str:
+        """Uses Z3 context-solver-simplify tactic to derive clean, division-free Python guards."""
+        goal = z3.Goal()
+        for c in path_conditions:
+            goal.add(c)
+        goal.add(violation_cond)
+        simplified = z3.Tactic("ctx-solver-simplify")(goal).as_expr()
+        # Extract atomic clauses not already implied by path_conditions
+        clauses = simplified.children() if z3.is_and(simplified) else [simplified]
+        novel = [
+            str(cl).replace("Not(", "not (")
+            for cl in clauses
+            if not z3.is_true(cl) and "/" not in str(cl)
+        ]
+        if len(novel) == 1:
+            return f"if {novel[0]}:\n    return 0"
+        return fallback_code
 
     def check_branch_feasibility(
         self,
@@ -96,27 +119,36 @@ class SymbolicSolver:
         function_name: str,
         line_number: int,
         path_conditions: List[z3.BoolRef],
+        safety_assumptions: List[z3.BoolRef],
         postcondition: z3.BoolRef,
         contract_str: str,
         return_code: str = "result",
         env: Optional[Dict[str, z3.ArithRef]] = None,
     ) -> Optional[VerificationBug]:
+        """Isolates postcondition proof from prior division-by-zero states and simplifies the guard."""
         self.solver.push()
         for cond in path_conditions:
             self.solver.add(cond)
-        self.solver.add(z3.Not(postcondition))
+        for safe_cond in safety_assumptions:
+            self.solver.add(safe_cond)
+        violation = z3.Not(postcondition)
+        self.solver.add(violation)
 
         if self.solver.check() == z3.sat:
             ce = self._extract_full_state(env)
             self.solver.pop()
             guard_expr = contract_str.replace("result", f"({return_code})")
+            fallback = f"if not ({guard_expr}):\n    return 0"
+            clean_fix = self._simplify_violation_guard(
+                path_conditions + safety_assumptions, violation, fallback
+            )
             return VerificationBug(
                 function_name=function_name,
                 line_number=line_number,
                 bug_type="ContractViolation (Proven)",
                 description=f"Return expression `{return_code}` violates `@ensures(\"{contract_str}\")`.",
                 counterexample=ce,
-                suggested_fix=f"if not ({guard_expr}):\n    return 0",
+                suggested_fix=clean_fix,
             )
         self.solver.pop()
         return None

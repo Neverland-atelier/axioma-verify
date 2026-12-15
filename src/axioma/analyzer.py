@@ -4,13 +4,14 @@ import z3
 from axioma.solver import SymbolicSolver, VerificationBug
 
 class SymbolicAnalyzer(ast.NodeVisitor):
-    """Walks Python ASTs, extracts formal contracts, and builds symbolic execution paths."""
+    """Walks Python ASTs, isolates proof obligations, and builds symbolic execution paths."""
 
     def __init__(self) -> None:
         self.bugs: List[VerificationBug] = []
         self.symbolic_solver = SymbolicSolver()
         self.env: Dict[str, z3.ArithRef] = {}
         self.path_conditions: List[z3.BoolRef] = []
+        self.safety_assumptions: List[z3.BoolRef] = []
         self.current_function: str = "<module>"
         self.postconditions: List[str] = []
 
@@ -24,6 +25,7 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         self.symbolic_solver = SymbolicSolver()
         self.env = {}
         self.path_conditions = []
+        self.safety_assumptions = []
         self.postconditions = []
 
         for decorator in node.decorator_list:
@@ -98,6 +100,7 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                             function_name=self.current_function,
                             line_number=node.lineno,
                             path_conditions=self.path_conditions,
+                            safety_assumptions=self.safety_assumptions,
                             postcondition=z3_contract,
                             contract_str=contract_str,
                             return_code=ret_code,
@@ -141,6 +144,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                 )
                 if bug:
                     self.bugs.append(bug)
+                # Isolate subsequent proof obligations by assuming divisor != 0
+                self.safety_assumptions.append(right != 0)
                 return left / right
         return None
 
