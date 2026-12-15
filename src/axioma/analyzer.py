@@ -26,7 +26,6 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         self.path_conditions = []
         self.postconditions = []
 
-        # Extract @ensures("...") formal contracts from decorators
         for decorator in node.decorator_list:
             if (
                 isinstance(decorator, ast.Call)
@@ -54,7 +53,6 @@ class SymbolicAnalyzer(ast.NodeVisitor):
     def visit_If(self, node: ast.If) -> None:
         cond = self._eval_cond(node.test)
         if cond is not None:
-            # True branch
             self.path_conditions.append(cond)
             dead_branch = self.symbolic_solver.check_branch_feasibility(
                 function_name=self.current_function,
@@ -69,7 +67,6 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                     self.visit(stmt)
             self.path_conditions.pop()
 
-            # False branch
             if node.orelse:
                 self.path_conditions.append(z3.Not(cond))
                 dead_else = self.symbolic_solver.check_branch_feasibility(
@@ -84,12 +81,12 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                         self.visit(stmt)
                 self.path_conditions.pop()
             elif true_returns:
-                # Early return pruning: subsequent statements only run if cond is False
                 self.path_conditions.append(z3.Not(cond))
 
     def visit_Return(self, node: ast.Return) -> None:
         if node.value:
             ret_expr = self._eval_expr(node.value)
+            ret_code = ast.unparse(node.value)
             if ret_expr is not None and self.postconditions:
                 prev_result = self.env.get("result")
                 self.env["result"] = ret_expr
@@ -103,6 +100,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                             path_conditions=self.path_conditions,
                             postcondition=z3_contract,
                             contract_str=contract_str,
+                            return_code=ret_code,
+                            env=self.env,
                         )
                         if bug:
                             self.bugs.append(bug)
@@ -114,20 +113,16 @@ class SymbolicAnalyzer(ast.NodeVisitor):
     def _eval_expr(self, node: ast.AST) -> Optional[z3.ArithRef]:
         if isinstance(node, ast.Constant) and isinstance(node.value, int):
             return z3.IntVal(node.value)
-
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             operand = self._eval_expr(node.operand)
             return -operand if operand is not None else None
-
         if isinstance(node, ast.Name):
             return self.env.get(node.id)
-
         if isinstance(node, ast.BinOp):
             left = self._eval_expr(node.left)
             right = self._eval_expr(node.right)
             if left is None or right is None:
                 return None
-
             if isinstance(node.op, ast.Add):
                 return left + right
             if isinstance(node.op, ast.Sub):
@@ -135,16 +130,18 @@ class SymbolicAnalyzer(ast.NodeVisitor):
             if isinstance(node.op, ast.Mult):
                 return left * right
             if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                divisor_code = ast.unparse(node.right)
                 bug = self.symbolic_solver.check_zero_division(
                     function_name=self.current_function,
                     line_number=node.lineno,
                     path_conditions=self.path_conditions,
                     divisor_expr=right,
+                    divisor_code=divisor_code,
+                    env=self.env,
                 )
                 if bug:
                     self.bugs.append(bug)
                 return left / right
-
         return None
 
     def _eval_cond(self, node: ast.AST) -> Optional[z3.BoolRef]:
@@ -156,13 +153,11 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                 return z3.And(*values)
             if isinstance(node.op, ast.Or):
                 return z3.Or(*values)
-
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
             left = self._eval_expr(node.left)
             right = self._eval_expr(node.comparators[0])
             if left is None or right is None:
                 return None
-
             op = node.ops[0]
             if isinstance(op, ast.Eq):
                 return left == right
@@ -176,5 +171,4 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                 return left > right
             if isinstance(op, ast.GtE):
                 return left >= right
-
         return None
