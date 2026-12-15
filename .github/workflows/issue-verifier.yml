@@ -121,7 +121,7 @@ jobs:
                   f"    Entry([Entrada: {funcs[0] if funcs else 'func'}]) --> Cond{{Ramas Simbólicas}}\n"
                   "    Cond -->|False| SafeRet([return 0 - UNSAT Bugs]):::safe\n"
                   f"    Cond -->|True| VulnNode[Línea {vulns[0]['line_number']}: {vuln_summary}]:::danger\n"
-                  "    VulnNode -->|CEGIS Patch + Re-Verify| FixedNode([✔ Parche Certificado UNSAT]):::safe\n"
+                  "    VulnNode -->|CEGIS Patch + Re-Verify| {("FixedNode([✔ Parche Certificado UNSAT]):::safe" if reverified else "FixedNode([⚠ Iteración 2 Requerida]):::danger")}\n"
                   "    classDef danger fill:#4c1d1d,stroke:#ef4444,color:#fecaca;\n"
                   "    classDef safe fill:#14532d,stroke:#22c55e,color:#bbf7d0;\n"
                   "```"

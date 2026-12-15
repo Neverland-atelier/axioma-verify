@@ -162,6 +162,9 @@ class SymbolicAnalyzer(ast.NodeVisitor):
             left = self._eval_expr(node.left)
             right = self._eval_expr(node.comparators[0])
             if left is None or right is None:
+                left = self._eval_cond(node.left)
+                right = self._eval_cond(node.comparators[0])
+            if left is None or right is None:
                 return None
             op = node.ops[0]
             if isinstance(op, ast.Eq):
