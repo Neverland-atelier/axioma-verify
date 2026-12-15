@@ -3,9 +3,8 @@ from typing import Dict, List, Optional
 import z3
 from axioma.solver import SymbolicSolver, VerificationBug
 
-
 class SymbolicAnalyzer(ast.NodeVisitor):
-    """Walks Python ASTs and builds symbolic execution paths."""
+    """Walks Python ASTs, extracts formal contracts, and builds symbolic execution paths."""
 
     def __init__(self) -> None:
         self.bugs: List[VerificationBug] = []
@@ -13,6 +12,7 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         self.env: Dict[str, z3.ArithRef] = {}
         self.path_conditions: List[z3.BoolRef] = []
         self.current_function: str = "<module>"
+        self.postconditions: List[str] = []
 
     def analyze_source(self, source_code: str) -> List[VerificationBug]:
         tree = ast.parse(source_code)
@@ -24,6 +24,19 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         self.symbolic_solver = SymbolicSolver()
         self.env = {}
         self.path_conditions = []
+        self.postconditions = []
+
+        # Extract @ensures("...") formal contracts from decorators
+        for decorator in node.decorator_list:
+            if (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "ensures"
+                and decorator.args
+                and isinstance(decorator.args[0], ast.Constant)
+                and isinstance(decorator.args[0].value, str)
+            ):
+                self.postconditions.append(decorator.args[0].value)
 
         for arg in node.args.args:
             self.env[arg.arg] = self.symbolic_solver.declare_int(arg.arg)
@@ -48,6 +61,7 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                 line_number=node.lineno,
                 path_conditions=self.path_conditions,
             )
+            true_returns = any(isinstance(s, ast.Return) for s in node.body)
             if dead_branch:
                 self.bugs.append(dead_branch)
             else:
@@ -69,14 +83,41 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                     for stmt in node.orelse:
                         self.visit(stmt)
                 self.path_conditions.pop()
+            elif true_returns:
+                # Early return pruning: subsequent statements only run if cond is False
+                self.path_conditions.append(z3.Not(cond))
 
     def visit_Return(self, node: ast.Return) -> None:
         if node.value:
-            self._eval_expr(node.value)
+            ret_expr = self._eval_expr(node.value)
+            if ret_expr is not None and self.postconditions:
+                prev_result = self.env.get("result")
+                self.env["result"] = ret_expr
+                for contract_str in self.postconditions:
+                    contract_ast = ast.parse(contract_str, mode="eval").body
+                    z3_contract = self._eval_cond(contract_ast)
+                    if z3_contract is not None:
+                        bug = self.symbolic_solver.check_postcondition(
+                            function_name=self.current_function,
+                            line_number=node.lineno,
+                            path_conditions=self.path_conditions,
+                            postcondition=z3_contract,
+                            contract_str=contract_str,
+                        )
+                        if bug:
+                            self.bugs.append(bug)
+                if prev_result is not None:
+                    self.env["result"] = prev_result
+                else:
+                    del self.env["result"]
 
     def _eval_expr(self, node: ast.AST) -> Optional[z3.ArithRef]:
         if isinstance(node, ast.Constant) and isinstance(node.value, int):
             return z3.IntVal(node.value)
+
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            operand = self._eval_expr(node.operand)
+            return -operand if operand is not None else None
 
         if isinstance(node, ast.Name):
             return self.env.get(node.id)
@@ -107,6 +148,15 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         return None
 
     def _eval_cond(self, node: ast.AST) -> Optional[z3.BoolRef]:
+        if isinstance(node, ast.BoolOp):
+            values = [self._eval_cond(v) for v in node.values]
+            if any(v is None for v in values):
+                return None
+            if isinstance(node.op, ast.And):
+                return z3.And(*values)
+            if isinstance(node.op, ast.Or):
+                return z3.Or(*values)
+
         if isinstance(node, ast.Compare) and len(node.ops) == 1:
             left = self._eval_expr(node.left)
             right = self._eval_expr(node.comparators[0])
