@@ -21,10 +21,10 @@
 ## Architecture & CEGIS Pipeline
 
 ```mermaid
-flowchart LR
-    A[Python Source / AI Code] --> B[AST Parser & Contract Extractor]
+flowchart TD
+    A[Python Source / AI Code] --> B[AST & Contract Extractor]
     B --> C[Symbolic Execution Engine]
-    C -->|Path Conditions & @ensures| D[Z3 SMT Theorem Prover]
+    C -->|Constraints & @ensures| D[Z3 SMT Theorem Prover]
     D -->|SAT: Counterexample Found| E[Formal Vulnerability Certificate]
     D -->|UNSAT: Impossible Path| F[Dead Branch Alert]
     D -->|All Paths Safe| G[✔ Formally Verified]

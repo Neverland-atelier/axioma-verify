@@ -21,10 +21,10 @@
 ## Arquitectura y Flujo CEGIS
 
 ```mermaid
-flowchart LR
-    A[Código Python / IA] --> B[Parser AST y Extractor de Contratos]
+flowchart TD
+    A[Código Python / IA] --> B[Parser AST y Contratos]
     B --> C[Motor de Ejecución Simbólica]
-    C -->|Condiciones de Ruta y @ensures| D[Solucionador SMT Z3]
+    C -->|Restricciones y @ensures| D[Solucionador SMT Z3]
     D -->|SAT: Contraejemplo Hallado| E[Certificado Formal de Vulnerabilidad]
     D -->|UNSAT: Ruta Imposible| F[Alerta de Rama Muerta]
     D -->|Todas las Rutas Seguras| G[✔ Verificado Formalmente]
