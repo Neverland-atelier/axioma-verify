@@ -22,7 +22,7 @@ jobs:
       - name: Extract Python snippet & Run Z3 Formal Verification
         id: verify
         env:
-          ISSUE_BODY: \${{ github.event.issue.body }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           python3 - << 'PYEOF'
           import json, os, re, subprocess
