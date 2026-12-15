@@ -1,0 +1,82 @@
+name: Axioma Issue Formal Verifier
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  verify-issue-code:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Axioma dependencies
+        run: |
+          pip install -r requirements.txt
+      - name: Extract Python snippet & Run Z3 Formal Verification
+        id: verify
+        env:
+          ISSUE_BODY: \${{ github.event.issue.body }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, re, subprocess
+
+          body = os.environ.get("ISSUE_BODY", "")
+          match = re.search(r"```python\s*(.*?)```", body, re.DOTALL)
+          if not match:
+              with open("report.md", "w") as f:
+                  f.write("⚠️ **Axioma Bot:** No ```python``` code block detected in this issue.")
+              exit(0)
+
+          with open("candidate.py", "w") as f:
+              f.write(match.group(1))
+
+          res = subprocess.run(
+              ["python", "-m", "axioma.cli", "candidate.py", "--json"],
+              env={**os.environ, "PYTHONPATH": "src"},
+              capture_output=True,
+              text=True,
+          )
+          data = json.loads(res.stdout)
+
+          if data.get("status") == "VERIFIED_SAFE":
+              msg = (
+                  "### ✅ AXIOMA Formal Verification Passed\n\n"
+                  "**Engine:** Z3 SMT Theorem Prover\n"
+                  "**Result:** All symbolic execution paths and formal contracts (`@ensures`) are mathematically proven safe."
+              )
+          else:
+              rows = "\n".join(
+                  f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
+                  for b in data.get("proven_vulnerabilities", [])
+              )
+              msg = (
+                  "### 🚨 AXIOMA Formal Verification Failed — Vulnerabilities Proven\n\n"
+                  "**Engine:** Z3 SMT Theorem Prover\n\n"
+                  "| Function | Line | Proven Vulnerability | Mathematical Counterexample |\n"
+                  "| :--- | :---: | :--- | :--- |\n"
+                  f"{rows}\n\n"
+                  "> *Generated automatically via CEGIS Formal Verification Pipeline.*"
+              )
+
+          with open("report.md", "w") as f:
+              f.write(msg)
+          PYEOF
+      - name: Post Formal Proof to Issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('report.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body
+            });
