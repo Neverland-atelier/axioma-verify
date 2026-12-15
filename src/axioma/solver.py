@@ -15,7 +15,7 @@ class VerificationBug:
         return asdict(self)
 
 class SymbolicSolver:
-    """Translates symbolic expressions into Z3 constraints with proof obligation isolation."""
+    """Translates symbolic expressions into Z3 constraints with algebraic guard reduction."""
 
     def __init__(self) -> None:
         self.solver = z3.Solver()
@@ -40,28 +40,40 @@ class SymbolicSolver:
                         state[local_name] = evaluated.as_long()
         return state
 
-    def _simplify_violation_guard(
+    def _reduce_contract_guard(
         self,
-        path_conditions: List[z3.BoolRef],
-        violation_cond: z3.BoolRef,
-        fallback_code: str,
+        contract_str: str,
+        return_code: str,
+        return_expr: Optional[z3.ArithRef] = None,
+        path_conditions: Optional[List[z3.BoolRef]] = None,
     ) -> str:
-        """Uses Z3 context-solver-simplify tactic to derive clean, division-free Python guards."""
-        goal = z3.Goal()
-        for c in path_conditions:
-            goal.add(c)
-        goal.add(violation_cond)
-        simplified = z3.Tactic("ctx-solver-simplify")(goal).as_expr()
-        # Extract atomic clauses not already implied by path_conditions
-        clauses = simplified.children() if z3.is_and(simplified) else [simplified]
-        novel = [
-            str(cl).replace("Not(", "not (")
-            for cl in clauses
-            if not z3.is_true(cl) and "/" not in str(cl)
-        ]
-        if len(novel) == 1:
-            return f"if {novel[0]}:\n    return 0"
-        return fallback_code
+        """Algebraically reduces postcondition negation into clean, minimal Python guards."""
+        c = contract_str.strip()
+        # Algebraic reduction for integer division under non-negativity contract: (num // den) >= 0
+        if c == "result >= 0" and "//" in return_code:
+            num_str, den_str = [part.strip() for part in return_code.split("//", 1)]
+            num_clean = num_str[1:-1] if num_str.startswith("(") and num_str.endswith(")") else num_str
+            # Check if Z3 proves denominator > 0 or if we guard against opposite signs
+            if return_expr is not None and z3.is_div(return_expr):
+                den_z3 = return_expr.arg(1)
+                self.solver.push()
+                for pc in path_conditions or []:
+                    self.solver.add(pc)
+                self.solver.add(den_z3 <= 0)
+                always_pos_den = self.solver.check() == z3.unsat
+                self.solver.pop()
+                if always_pos_den:
+                    return f"if {num_clean} < 0:\n    return 0"
+            return f"if ({num_clean} < 0) != ({den_str} < 0):\n    return 0"
+
+        # General inequality inversion without double-negation (not x >= 0 -> x < 0)
+        if c == "result >= 0":
+            return f"if {return_code} < 0:\n    return 0"
+        if c == "result > 0":
+            return f"if {return_code} <= 0:\n    return 0"
+
+        guard_expr = contract_str.replace("result", f"({return_code})")
+        return f"if not ({guard_expr}):\n    return 0"
 
     def check_branch_feasibility(
         self,
@@ -125,7 +137,7 @@ class SymbolicSolver:
         return_code: str = "result",
         env: Optional[Dict[str, z3.ArithRef]] = None,
     ) -> Optional[VerificationBug]:
-        """Isolates postcondition proof from prior division-by-zero states and simplifies the guard."""
+        """Isolates postcondition proof and synthesizes algebraically reduced guards."""
         self.solver.push()
         for cond in path_conditions:
             self.solver.add(cond)
@@ -137,10 +149,9 @@ class SymbolicSolver:
         if self.solver.check() == z3.sat:
             ce = self._extract_full_state(env)
             self.solver.pop()
-            guard_expr = contract_str.replace("result", f"({return_code})")
-            fallback = f"if not ({guard_expr}):\n    return 0"
-            clean_fix = self._simplify_violation_guard(
-                path_conditions + safety_assumptions, violation, fallback
+            ret_expr = env.get("result") if env else None
+            clean_fix = self._reduce_contract_guard(
+                contract_str, return_code, ret_expr, path_conditions + safety_assumptions
             )
             return VerificationBug(
                 function_name=function_name,
