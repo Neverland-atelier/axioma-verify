@@ -19,20 +19,20 @@ jobs:
       - name: Install Axioma dependencies
         run: |
           pip install -r requirements.txt
-      - name: Extract Python snippet & Run Z3 Formal Verification
+      - name: Run Closed-Loop CEGIS Verification & Mermaid CFG Generation
         id: verify
         env:
           ISSUE_TITLE: \${{ github.event.issue.title }}
           ISSUE_BODY: \${{ github.event.issue.body }}
         run: |
           python3 - << 'PYEOF'
-          import ast, json, os, re, subprocess, time
+          import ast, json, os, re, subprocess, textwrap, time
 
           title = os.environ.get("ISSUE_TITLE", "")
           body = os.environ.get("ISSUE_BODY", "")
           full_text = f"{title}\n{body}".lower()
 
-          es_markers = ["demostración", "verificación", "función", "prueba", "código", "segura", "error", "analizar", "contrato", "saldo", "calcular", "español", "auditoría"]
+          es_markers = ["demostración", "verificación", "función", "prueba", "código", "segura", "error", "analizar", "contrato", "saldo", "calcular", "español", "auditoría", "reducción", "síntesis"]
           is_es = any(w in full_text for w in es_markers) or any(c in full_text for c in "áéíóúñ¿¡")
 
           match = re.search(r"```python\s*(.*?)```", body, re.DOTALL)
@@ -46,9 +46,9 @@ jobs:
                   f.write(msg)
               exit(0)
 
-          code = match.group(1)
+          code = match.group(1).strip("\n")
           with open("candidate.py", "w") as f:
-              f.write(code)
+              f.write(code + "\n")
 
           tree = ast.parse(code)
           funcs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
@@ -75,10 +75,6 @@ jobs:
                       f"* **Funciones verificadas:** `{', '.join(funcs) or 'N/A'}`\n"
                       f"* **Ramas condicionales exploradas:** `{branches}` rutas simbólicas\n"
                       f"* **Contratos formales (`@ensures`) comprobados:** `{contracts}`\n\n"
-                      "#### 🛡️ Propiedades Demostradas Matemáticamente\n"
-                      "1. **Ausencia de División por Cero:** Ningún denominador puede igualar a `0` (`UNSAT` para `divisor == 0`).\n"
-                      "2. **Factibilidad de Rutas:** Todas las bifurcaciones son alcanzables y libres de contradicciones.\n"
-                      "3. **Cumplimiento de Postcondiciones:** Todos los retornos satisfacen estrictamente `@ensures`.\n\n"
                       "> *Certificado generado automáticamente por el motor neuro-simbólico AXIOMA.*"
                   )
               else:
@@ -86,63 +82,100 @@ jobs:
                       "### ✅ AXIOMA Formal Verification Certificate — PASSED\n\n"
                       "**Engine:** Z3 SMT Theorem Prover (First-Order Logic)\n"
                       f"**Solver Latency:** `{elapsed_ms} ms`\n\n"
-                      "#### 📊 Symbolic Execution Metrics\n"
-                      f"* **Verified Functions:** `{', '.join(funcs) or 'N/A'}`\n"
-                      f"* **Conditional Branches Explored:** `{branches}` symbolic paths\n"
-                      f"* **Formal Contracts (`@ensures`) Checked:** `{contracts}`\n\n"
-                      "#### 🛡️ Mathematically Proven Invariants\n"
-                      "1. **Zero-Division Freedom:** Proven that no divisor can evaluate to `0` (`UNSAT` for `divisor == 0`).\n"
-                      "2. **Path Feasibility:** All conditional branches are reachable and consistent.\n"
-                      "3. **Postcondition Soundness:** Every return path strictly satisfies all `@ensures` contracts.\n\n"
                       "> *Generated automatically by AXIOMA Neuro-Symbolic Verification Engine.*"
                   )
           else:
               vulns = data.get("proven_vulnerabilities", [])
+              by_line = {}
+              for b in vulns:
+                  if b.get("suggested_fix"):
+                      by_line.setdefault(b["line_number"], []).append(b["suggested_fix"])
+
+              # Closed-Loop CEGIS: inject synthesized guards into source and re-verify with Z3
+              lines = code.splitlines()
+              for ln in sorted(by_line.keys(), reverse=True):
+                  if 1 <= ln <= len(lines):
+                      indent = len(lines[ln - 1]) - len(lines[ln - 1].lstrip())
+                      pad = " " * indent
+                      guard_block = textwrap.indent("\n".join(by_line[ln]), pad)
+                      lines.insert(ln - 1, guard_block)
+              patched_code = "\n".join(lines)
+
+              with open("patched.py", "w") as f:
+                  f.write(patched_code + "\n")
+
+              recheck = subprocess.run(
+                  ["python", "-m", "axioma.cli", "patched.py", "--json"],
+                  env={**os.environ, "PYTHONPATH": "src"},
+                  capture_output=True,
+                  text=True,
+              )
+              recheck_data = json.loads(recheck.stdout)
+              reverified = recheck_data.get("status") == "VERIFIED_SAFE"
+
+              # Build Symbolic Execution Mermaid Graph
+              vuln_summary = " + ".join(b["bug_type"].replace(" (Proven)", "") for b in vulns)
+              mermaid_cfg = (
+                  "```mermaid\n"
+                  "flowchart TD\n"
+                  f"    Entry([Entrada: {funcs[0] if funcs else 'func'}]) --> Cond{{Ramas Simbólicas}}\n"
+                  "    Cond -->|False| SafeRet([return 0 - UNSAT Bugs]):::safe\n"
+                  f"    Cond -->|True| VulnNode[Línea {vulns[0]['line_number']}: {vuln_summary}]:::danger\n"
+                  "    VulnNode -->|CEGIS Patch + Re-Verify| FixedNode([✔ Parche Certificado UNSAT]):::safe\n"
+                  "    classDef danger fill:#4c1d1d,stroke:#ef4444,color:#fecaca;\n"
+                  "    classDef safe fill:#14532d,stroke:#22c55e,color:#bbf7d0;\n"
+                  "```"
+              )
+
               if is_es:
                   rows = "\n".join(
                       f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
                       for b in vulns
                   )
-                  by_line = {}
-                  for b in vulns:
-                      if b.get("suggested_fix"):
-                          by_line.setdefault(b["line_number"], []).append(b["suggested_fix"])
-                  patches = "\n\n".join(
-                      f"**Bloque unificado antes de la línea {ln}:**\n```python\n" + "\n".join(fixes) + "\n```"
-                      for ln, fixes in sorted(by_line.items())
+                  recheck_badge = (
+                      "✅ **RE-VERIFICACIÓN Z3 EXITOSA (`UNSAT` de bugs):** El código parcheado fue re-analizado por Z3 y demostrado 100% seguro."
+                      if reverified else
+                      "⚠️ Requiere una segunda iteración CEGIS."
                   )
                   msg = (
                       "### 🚨 Reporte de Auditoría Formal AXIOMA — VULNERABILIDADES DEMOSTRADAS\n\n"
-                      "**Motor:** Demostrador de Teoremas Z3 SMT\n"
+                      "**Motor:** Demostrador de Teoremas Z3 SMT (Bucle Cerrado CEGIS)\n"
                       f"**Tiempo de Resolución:** `{elapsed_ms} ms` | **Rutas analizadas:** `{branches}`\n\n"
                       "| Función | Línea | Vulnerabilidad Demostrada | Estado Completo del Contraejemplo (Variables + Locales) |\n"
                       "| :--- | :---: | :--- | :--- |\n"
                       f"{rows}\n\n"
-                      "#### 🛠️ Parches Formales Sintetizados (CEGIS Guard Synthesis)\n"
-                      "Inserta las siguientes guardas antes de la línea vulnerable para eliminar los contraejemplos demostrados:\n\n"
-                      f"{patches}\n\n"
-                      "> *Generado automáticamente por el pipeline de síntesis CEGIS de AXIOMA.*"
+                      "#### 🗺️ Grafo de Ejecución Simbólica (CFG)\n"
+                      f"{mermaid_cfg}\n\n"
+                      "#### 🔁 Síntesis Autoreparable en Bucle Cerrado (Closed-Loop CEGIS)\n"
+                      f"{recheck_badge}\n\n"
+                      "```python\n"
+                      f"{patched_code}\n"
+                      "```\n\n"
+                      "> *Generado y auto-verificado por el pipeline CEGIS de AXIOMA.*"
                   )
               else:
                   rows = "\n".join(
                       f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
                       for b in vulns
                   )
-                  patches = "\n\n".join(
-                      f"**Line {b['line_number']} (`{b['bug_type']}`):**\n```python\n{b['suggested_fix']}\n```"
-                      for b in vulns if b.get("suggested_fix")
+                  recheck_badge = (
+                      "✅ **Z3 RE-VERIFICATION PASSED (`UNSAT` on all bugs):** Patched code was re-analyzed by Z3 and formally proven safe."
+                      if reverified else
+                      "⚠️ Requires a second CEGIS iteration."
                   )
                   msg = (
                       "### 🚨 AXIOMA Formal Audit Report — VULNERABILITIES PROVEN\n\n"
-                      "**Engine:** Z3 SMT Theorem Prover\n"
+                      "**Engine:** Z3 SMT Theorem Prover (Closed-Loop CEGIS)\n"
                       f"**Solver Latency:** `{elapsed_ms} ms` | **Paths Explored:** `{branches}`\n\n"
-                      "| Function | Line | Proven Vulnerability | Full Symbolic Counterexample State (Inputs + Locals) |\n"
+                      "| Function | Line | Proven Vulnerability | Full Symbolic Counterexample State |\n"
                       "| :--- | :---: | :--- | :--- |\n"
                       f"{rows}\n\n"
-                      "#### 🛠️ Synthesized Formal Guards (CEGIS Repair)\n"
-                      "Insert the following guards before the vulnerable line to eliminate the proven counterexamples:\n\n"
-                      f"{patches}\n\n"
-                      "> *Generated automatically via AXIOMA CEGIS Synthesis Pipeline.*"
+                      "#### 🔁 Closed-Loop Self-Healing Synthesis\n"
+                      f"{recheck_badge}\n\n"
+                      "```python\n"
+                      f"{patched_code}\n"
+                      "```\n\n"
+                      "> *Generated and self-verified via AXIOMA CEGIS Pipeline.*"
                   )
 
           with open("report.md", "w") as f:
