@@ -1,5 +1,7 @@
 # AXIOMA — Neuro-Symbolic Formal Verification Engine
 
+🌐 **English** | 🇪🇸 **[Leer en Español](README.es.md)**
+
 **Axioma** is a neuro-symbolic static analyzer that formally verifies Python code—specifically targeting subtle logical hallucinations and contract violations introduced by Large Language Models (LLMs). Instead of relying on heuristic linting or random fuzzing, Axioma translates Python Abstract Syntax Trees (AST) into first-order logic constraints and uses Microsoft Research's **Z3 Theorem Prover** to mathematically prove vulnerabilities before runtime.
 
 ---
