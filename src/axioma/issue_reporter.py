@@ -6,6 +6,22 @@ import subprocess
 import sys
 import textwrap
 import time
+from typing import Set
+
+
+class DeadBranchEliminator(ast.NodeTransformer):
+    """AST pass that physically prunes proven UNSAT conditional branches."""
+
+    def __init__(self, dead_lines: Set[int]) -> None:
+        self.dead_lines = dead_lines
+
+    def visit_If(self, node: ast.If):
+        self.generic_visit(node)
+        if node.lineno in self.dead_lines:
+            # If an else branch exists, promote it; otherwise prune the dead If node entirely
+            return node.orelse if node.orelse else None
+        return node
+
 
 def generate_issue_report(title: str, body: str) -> str:
     full_text = f"{title}\n{body}".lower()
@@ -63,11 +79,16 @@ def generate_issue_report(title: str, body: str) -> str:
         )
 
     vulns = data.get("proven_vulnerabilities", [])
+    dead_lines: Set[int] = set()
     by_line = {}
+
     for b in vulns:
-        if b.get("suggested_fix"):
+        if "UnreachableBranch" in b.get("bug_type", ""):
+            dead_lines.add(b["line_number"])
+        elif b.get("suggested_fix"):
             by_line.setdefault(b["line_number"], []).append(b["suggested_fix"])
 
+    # Step 1: Inject synthesized guards for runtime/contract vulnerabilities
     lines = code.splitlines()
     for ln in sorted(by_line.keys(), reverse=True):
         if 1 <= ln <= len(lines):
@@ -76,6 +97,13 @@ def generate_issue_report(title: str, body: str) -> str:
             guard_block = textwrap.indent("\n".join(by_line[ln]), pad)
             lines.insert(ln - 1, guard_block)
     patched_code = "\n".join(lines)
+
+    # Step 2: Physically eliminate proven UNSAT dead branches via AST NodeTransformer
+    if dead_lines:
+        patched_tree = ast.parse(patched_code)
+        pruned_tree = DeadBranchEliminator(dead_lines).visit(patched_tree)
+        ast.fix_missing_locations(pruned_tree)
+        patched_code = ast.unparse(pruned_tree)
 
     with open("patched.py", "w", encoding="utf-8") as f:
         f.write(patched_code + "\n")
@@ -159,6 +187,7 @@ def generate_issue_report(title: str, body: str) -> str:
         "```\n\n"
         "> *Generated and self-verified via AXIOMA CEGIS Pipeline.*"
     )
+
 
 if __name__ == "__main__":
     report = generate_issue_report(
