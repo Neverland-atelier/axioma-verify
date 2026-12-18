@@ -6,16 +6,16 @@
 
 ---
 
-## ¿Por qué Axioma? (Comparativa)
+### ¿Por qué Axioma? (Comparativa)
 
-| Capacidad | Linters Tradicionales (Pylint/Ruff) | Verificadores de Tipos (Mypy) | Pruebas Unitarias (Pytest) | **AXIOMA (Z3 SMT)** |
-| :--- | :---: | :---: | :---: | :---: |
-| Revisión de Sintaxis y Estilo | Sí | Parcial | No | Sí |
-| Seguridad Estática de Tipos | No | Sí | No | Sí |
-| **Generación Matemática de Contraejemplos** | No | No | Manual | **Automatizada (SMT)** |
-| **Demostración de Ramas Imposibles (`UNSAT`)** | Básica | No | No | **Demostración Formal** |
-| **Diseño por Contratos (`@requires` / `@ensures`)** | No | No | Solo en Ejecución | **Demostración Estática** |
-| **Inferencia de `@requires` y Exportación a Pytest** | No | No | No | **Automatizada** |
+| Capacidad | **AXIOMA (Z3 SMT)** | Linters (Pylint/Ruff) | Tipos (Mypy) | Pruebas (Pytest) |
+| :--- | :--- | :---: | :---: | :---: |
+| **Revisión de Sintaxis y Estilo** | **Sí** | Sí | Parcial | — |
+| **Seguridad Estática de Tipos** | **Sí** | — | Sí | — |
+| **Generación Matemática de Contraejemplos** | **Automatizada (SMT)** | — | — | Manual |
+| **Demostración de Ramas Imposibles (`UNSAT`)** | **Demostración Formal** | Básica | — | — |
+| **Diseño por Contratos (`@requires` / `@ensures`)** | **Demostración Estática** | — | — | Solo en Ejecución |
+| **Inferencia de `@requires` y Exportación a Pytest** | **Automatizada** | — | — | — |
 
 ---
 
