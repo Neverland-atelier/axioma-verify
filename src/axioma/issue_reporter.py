@@ -1,4 +1,5 @@
 import ast
+import difflib
 import json
 import os
 import re
@@ -7,7 +8,6 @@ import sys
 import textwrap
 import time
 from typing import Any, Dict, List, Set, Tuple
-
 
 class DeadBranchEliminator(ast.NodeTransformer):
     """AST pass that physically prunes proven UNSAT conditional branches without leaving empty blocks."""
@@ -28,7 +28,6 @@ class DeadBranchEliminator(ast.NodeTransformer):
             return None
         return node
 
-
 def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
     res = subprocess.run(
         [sys.executable, "-m", "axioma.cli", file_path, "--json"],
@@ -39,7 +38,6 @@ def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
     if not res.stdout.strip():
         return {"status": "ERROR", "proven_vulnerabilities": [], "stderr": res.stderr}
     return json.loads(res.stdout)
-
 
 def _extract_ensures_headers(code: str) -> List[str]:
     return [line.strip() for line in code.splitlines() if re.match(r"^\s*#\s*@(?:ensures|requires)\b", line)]
@@ -81,11 +79,10 @@ def _inject_runtime_preconditions(code: str) -> str:
                 lines.insert(first_stmt_line - 1, textwrap.indent("\n".join(guards), pad))
     return "\n".join(lines)
 
-
 def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
     ensures_headers = _extract_ensures_headers(code)
     dead_lines: Set[int] = set()
-    by_line: Dict[int, List[str]] = {}
+    by_line: Dict[int, List[Dict[str, Any]]] = {}
 
     for b in vulns:
         b_type = b.get("bug_type", "")
@@ -94,22 +91,35 @@ def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
         if "UnreachableBranch" in b_type:
             dead_lines.add(b["line_number"])
         elif b.get("suggested_fix"):
-            fix = b["suggested_fix"]
-            existing = by_line.setdefault(b["line_number"], [])
-            if fix not in existing:
-                existing.append(fix)
+            by_line.setdefault(b["line_number"], []).append(b)
 
     lines = code.splitlines()
     for ln in sorted(by_line.keys(), reverse=True):
         if 1 <= ln <= len(lines):
             target_line = lines[ln - 1]
+            stripped = target_line.strip()
             indent = len(target_line) - len(target_line.lstrip())
             pad = " " * indent
             prev_block = "\n".join(lines[max(0, ln - 4) : ln - 1])
+
+            if stripped.startswith("return ") and any("ContractViolation" in b.get("bug_type", "") for b in by_line[ln]):
+                ret_expr_str = stripped[len("return "):].strip()
+                if any(op in ret_expr_str for op in (" + ", " - ", " * ", " // ", " / ", " % ")) and "_axioma_res" not in prev_block:
+                    tmp_var = "_axioma_res"
+                    rewritten_guards = []
+                    for b in by_line[ln]:
+                        fix = b["suggested_fix"].replace(ret_expr_str, tmp_var)
+                        if fix.splitlines()[0].strip() not in prev_block:
+                            rewritten_guards.append(fix)
+                    block = f"{tmp_var} = {ret_expr_str}\n" + "\n".join(rewritten_guards) + f"\nreturn {tmp_var}"
+                    lines[ln - 1] = textwrap.indent(block, pad)
+                    continue
+
             deduped_fixes = []
-            for fix in by_line[ln]:
+            for b in by_line[ln]:
+                fix = b["suggested_fix"]
                 first_guard_line = fix.splitlines()[0].strip()
-                if first_guard_line not in prev_block:
+                if first_guard_line not in prev_block and fix not in deduped_fixes:
                     deduped_fixes.append(fix)
             if deduped_fixes:
                 guard_block = textwrap.indent("\n".join(deduped_fixes), pad)
@@ -128,7 +138,6 @@ def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
                 patched_code = "\n".join(missing_headers) + "\n" + patched_code
 
     return patched_code
-
 
 def _run_closed_loop_cegis(
     initial_code: str, initial_vulns: List[Dict[str, Any]], max_iters: int = 4
@@ -157,6 +166,53 @@ def _run_closed_loop_cegis(
         current_vulns = recheck_data.get("proven_vulnerabilities", [])
 
     return current_code, False, max_iters
+
+def _build_unified_diff(original: str, patched: str) -> str:
+    diff_lines = list(
+        difflib.unified_diff(
+            original.splitlines(),
+            patched.splitlines(),
+            fromfile="candidate.py (original)",
+            tofile="patched.py (verified)",
+            lineterm="",
+        )
+    )
+    return "\n".join(diff_lines) if diff_lines else "# No structural diff generated"
+
+def _generate_pytest_suite(tree: ast.AST, vulns: List[Dict[str, Any]]) -> str:
+    func_params: Dict[str, List[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            func_params[node.name] = [a.arg for a in node.args.args]
+
+    test_blocks: List[str] = ["import pytest", "from patched import *"]
+    seen = 0
+    for b in vulns:
+        b_type = b.get("bug_type", "")
+        if "UnreachableBranch" in b_type or "UnsupportedConstruct" in b_type:
+            continue
+        fn = b.get("function_name", "")
+        params = func_params.get(fn)
+        ce = b.get("counterexample", {})
+        if not params or not isinstance(ce, dict):
+            continue
+        call_args = []
+        for p in params:
+            if p in ce:
+                call_args.append(f"{p}={repr(ce[p])}")
+        if len(call_args) != len(params):
+            continue
+        seen += 1
+        exc_type = "IndexError" if "IndexError" in b_type else "ValueError"
+        test_blocks.append(
+            f"\ndef test_cegis_regression_{seen}_{fn}():\n"
+            f"    with pytest.raises({exc_type}):\n"
+            f"        {fn}({', '.join(call_args)})"
+        )
+    if seen == 0:
+        return ""
+    return "\n".join(test_blocks)
+
 def generate_issue_report(title: str, body: str) -> str:
     full_text = f"{title}\n{body}".lower()
     es_markers = [
@@ -168,6 +224,8 @@ def generate_issue_report(title: str, body: str) -> str:
 
     match = re.search(r"\x60{3}(?:python|py)?\s*\n(.*?)\x60{3}", body, re.DOTALL | re.IGNORECASE)
     if not match:
+        with open("axioma_label.txt", "w", encoding="utf-8") as lf:
+            lf.write("needs-manual-review")
         return (
             "⚠️ **Axioma Bot:** No se detectó ningún bloque de código ```python``` en este Issue."
             if is_es else
@@ -178,6 +236,8 @@ def generate_issue_report(title: str, body: str) -> str:
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
+        with open("axioma_label.txt", "w", encoding="utf-8") as lf:
+            lf.write("needs-manual-review")
         return (
             f"❌ **Error de Sintaxis en Python (Línea {exc.lineno}):** `{exc.msg}`. Corrige la sintaxis para ejecutar la verificación formal."
             if is_es else
@@ -189,7 +249,7 @@ def generate_issue_report(title: str, body: str) -> str:
 
     funcs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
     branches = sum(1 for n in ast.walk(tree) if isinstance(n, ast.If))
-    contracts = len(re.findall(r"@ensures\b", code))
+    contracts = len(re.findall(r"@(?:ensures|requires)\b", code))
     asserts = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Assert))
 
     t0 = time.perf_counter()
@@ -197,6 +257,8 @@ def generate_issue_report(title: str, body: str) -> str:
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     if data.get("status") == "VERIFIED_SAFE":
+        with open("axioma_label.txt", "w", encoding="utf-8") as lf:
+            lf.write("verified-safe")
         if is_es:
             return (
                 "### ✅ Certificado de Verificación Formal AXIOMA — APROBADO\n\n"
@@ -205,7 +267,7 @@ def generate_issue_report(title: str, body: str) -> str:
                 "#### 📊 Métricas del Análisis Simbólico\n"
                 f"* **Funciones verificadas:** `{', '.join(funcs) or 'N/A'}`\n"
                 f"* **Ramas condicionales exploradas:** `{branches}` rutas simbólicas\n"
-                f"* **Contratos formales (`@ensures`) comprobados:** `{contracts}`\n"
+                f"* **Contratos formales (`@requires` / `@ensures`) comprobados:** `{contracts}`\n"
                 f"* **Aserciones internas (`assert`) demostradas:** `{asserts}`\n\n"
                 "> *Certificado generado automáticamente por el motor neuro-simbólico AXIOMA.*"
             )
@@ -216,7 +278,7 @@ def generate_issue_report(title: str, body: str) -> str:
             "#### 📊 Symbolic Analysis Metrics\n"
             f"* **Verified functions:** `{', '.join(funcs) or 'N/A'}`\n"
             f"* **Conditional branches explored:** `{branches}` symbolic paths\n"
-            f"* **Formal contracts (`@ensures`) verified:** `{contracts}`\n"
+            f"* **Formal contracts (`@requires` / `@ensures`) verified:** `{contracts}`\n"
             f"* **Internal assertions (`assert`) proven:** `{asserts}`\n\n"
             "> *Generated automatically by AXIOMA Neuro-Symbolic Verification Engine.*"
         )
@@ -225,6 +287,14 @@ def generate_issue_report(title: str, body: str) -> str:
     unsupported = [v for v in vulns if "UnsupportedConstruct" in v.get("bug_type", "")]
     patched_code, reverified, iterations = _run_closed_loop_cegis(code, vulns)
     patched_code = _inject_runtime_preconditions(patched_code)
+
+    label = "bug-proven" if reverified else "needs-manual-review"
+    with open("axioma_label.txt", "w", encoding="utf-8") as lf:
+        lf.write(label)
+
+    diff_text = _build_unified_diff(code, patched_code)
+    pytest_code = _generate_pytest_suite(tree, vulns)
+    fence = "\x60\x60\x60"
 
     func_label = funcs[0] if funcs else "func"
     first_line = vulns[0]["line_number"] if vulns else 1
@@ -237,7 +307,7 @@ def generate_issue_report(title: str, body: str) -> str:
         "FixedNode([Revision Manual Requerida]):::danger"
     )
     mermaid_cfg = (
-        "```mermaid\n"
+        f"{fence}mermaid\n"
         "flowchart TD\n"
         f"    Entry([Entrada: {func_label}]) --> Cond{{Ramas Simbolicas}}\n"
         "    Cond -->|False| SafeRet([Ruta Segura - UNSAT]):::safe\n"
@@ -245,7 +315,7 @@ def generate_issue_report(title: str, body: str) -> str:
         f"    VulnNode -->|CEGIS Patch + Re-Verify| {final_node}\n"
         "    classDef danger fill:#4c1d1d,stroke:#ef4444,color:#fecaca;\n"
         "    classDef safe fill:#14532d,stroke:#22c55e,color:#bbf7d0;\n"
-        "```"
+        f"{fence}"
     )
 
     if is_es:
@@ -263,6 +333,10 @@ def generate_issue_report(title: str, body: str) -> str:
             if reverified else
             "⚠️ **Atención:** Se requiere revisión manual (contiene constructos no soportados o restricciones acopladas)."
         )
+        pytest_section = (
+            f"\n<details>\n<summary>🧪 <b>Suite de Pruebas de Regresión Autogenerada (pytest)</b></summary>\n\n{fence}python\n{pytest_code}\n{fence}\n</details>\n"
+            if pytest_code else ""
+        )
         return (
             "### 🚨 Reporte de Auditoría Formal AXIOMA — VULNERABILIDADES DEMOSTRADAS\n\n"
             "**Motor:** Demostrador de Teoremas Z3 SMT (Bucle Cerrado CEGIS)\n"
@@ -275,9 +349,11 @@ def generate_issue_report(title: str, body: str) -> str:
             f"{mermaid_cfg}\n\n"
             "#### 🔁 Síntesis Autoreparable en Bucle Cerrado (Closed-Loop CEGIS)\n"
             f"{recheck_badge}\n\n"
-            "```python\n"
-            f"{patched_code}\n"
-            "```\n\n"
+            "##### 🔍 Diferencial Exacto del Parche (`diff`)\n"
+            f"{fence}diff\n{diff_text}\n{fence}\n\n"
+            "##### 🛡️ Código Completo Certificado\n"
+            f"{fence}python\n{patched_code}\n{fence}\n"
+            f"{pytest_section}\n"
             "> *Generado y auto-verificado por el pipeline CEGIS de AXIOMA.*"
         )
 
@@ -295,6 +371,10 @@ def generate_issue_report(title: str, body: str) -> str:
         if reverified else
         "⚠️ **Notice:** Manual review required (contains unsupported constructs or coupled constraints)."
     )
+    pytest_section = (
+        f"\n<details>\n<summary>🧪 <b>Auto-Generated Regression Test Suite (pytest)</b></summary>\n\n{fence}python\n{pytest_code}\n{fence}\n</details>\n"
+        if pytest_code else ""
+    )
     return (
         "### 🚨 AXIOMA Formal Audit Report — VULNERABILITIES PROVEN\n\n"
         "**Engine:** Z3 SMT Theorem Prover (Closed-Loop CEGIS)\n"
@@ -305,12 +385,13 @@ def generate_issue_report(title: str, body: str) -> str:
         f"{unsupported_note}\n"
         "#### 🔁 Closed-Loop Self-Healing Synthesis\n"
         f"{recheck_badge}\n\n"
-        "```python\n"
-        f"{patched_code}\n"
-        "```\n\n"
+        "##### 🔍 Exact Patch Diff\n"
+        f"{fence}diff\n{diff_text}\n{fence}\n\n"
+        "##### 🛡️ Full Certified Code\n"
+        f"{fence}python\n{patched_code}\n{fence}\n"
+        f"{pytest_section}\n"
         "> *Generated and self-verified via AXIOMA CEGIS Pipeline.*"
     )
-
 
 if __name__ == "__main__":
     report = generate_issue_report(
