@@ -196,12 +196,26 @@ def _generate_pytest_suite(tree: ast.AST, vulns: List[Dict[str, Any]]) -> str:
         if len(call_args) != len(params):
             continue
         seen += 1
-        exc_type = "IndexError" if "IndexError" in b_type else "ValueError"
-        test_blocks.append(
-            f"\ndef test_cegis_regression_{seen}_{fn}():\n"
-            f"    with pytest.raises({exc_type}):\n"
-            f"        {fn}({', '.join(call_args)})"
-        )
+        fix_code = b.get("suggested_fix", "").strip()
+        if fix_code.startswith("return max(0,"):
+            test_blocks.append(
+                f"\ndef test_cegis_semantic_{seen}_{fn}():\n"
+                f"    res = {fn}({', '.join(call_args)})\n"
+                f"    assert res >= 0"
+            )
+        elif fix_code.startswith("return max(1,"):
+            test_blocks.append(
+                f"\ndef test_cegis_semantic_{seen}_{fn}():\n"
+                f"    res = {fn}({', '.join(call_args)})\n"
+                f"    assert res > 0"
+            )
+        else:
+            exc_type = "IndexError" if "IndexError" in b_type else "ValueError"
+            test_blocks.append(
+                f"\ndef test_cegis_regression_{seen}_{fn}():\n"
+                f"    with pytest.raises({exc_type}):\n"
+                f"        {fn}({', '.join(call_args)})"
+            )
     if seen == 0:
         return ""
     return "\n".join(test_blocks)
@@ -289,7 +303,7 @@ def generate_issue_report(title: str, body: str) -> str:
     pytest_code = _generate_pytest_suite(tree, vulns)
     fence = "\x60\x60\x60"
 
-    func_label = funcs[0] if funcs else "func"
+    func_label = vulns[0]["function_name"] if vulns else (funcs[0] if funcs else "func")
     first_line = vulns[0]["line_number"] if vulns else 1
     vuln_summary = " + ".join(
         b["bug_type"].replace(" (Proven)", "").replace(" (Warning)", "") for b in vulns

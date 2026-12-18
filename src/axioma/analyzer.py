@@ -426,6 +426,9 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         else:
             del self.env["result"]
 
+    def visit_Raise(self, node: ast.Raise) -> None:
+        self._has_returned_on_path = True
+
     def visit_Return(self, node: ast.Return) -> None:
         self._has_returned_on_path = True
         if node.value:
