@@ -105,7 +105,7 @@ def generate_issue_report(title: str, body: str) -> str:
     ]
     is_es = any(w in full_text for w in es_markers) or any(c in full_text for c in "áéíóúñ¿¡")
 
-    match = re.search(r"```python\s*(.*?)```", body, re.DOTALL)
+    match = re.search(r"\x60{3}(?:python|py)?\s*\n(.*?)\x60{3}", body, re.DOTALL | re.IGNORECASE)
     if not match:
         return (
             "⚠️ **Axioma Bot:** No se detectó ningún bloque de código ```python``` en este Issue."
