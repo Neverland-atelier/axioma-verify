@@ -34,7 +34,12 @@ def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
     return json.loads(res.stdout)
 
 
+def _extract_ensures_headers(code: str) -> List[str]:
+    return [line.strip() for line in code.splitlines() if re.match(r"^\s*#\s*@ensures\b", line)]
+
+
 def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
+    ensures_headers = _extract_ensures_headers(code)
     dead_lines: Set[int] = set()
     by_line: Dict[int, List[str]] = {}
 
@@ -53,10 +58,18 @@ def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
     lines = code.splitlines()
     for ln in sorted(by_line.keys(), reverse=True):
         if 1 <= ln <= len(lines):
-            indent = len(lines[ln - 1]) - len(lines[ln - 1].lstrip())
+            target_line = lines[ln - 1]
+            indent = len(target_line) - len(target_line.lstrip())
             pad = " " * indent
-            guard_block = textwrap.indent("\n".join(by_line[ln]), pad)
-            lines.insert(ln - 1, guard_block)
+            prev_block = "\n".join(lines[max(0, ln - 4) : ln - 1])
+            deduped_fixes = []
+            for fix in by_line[ln]:
+                first_guard_line = fix.splitlines()[0].strip()
+                if first_guard_line not in prev_block:
+                    deduped_fixes.append(fix)
+            if deduped_fixes:
+                guard_block = textwrap.indent("\n".join(deduped_fixes), pad)
+                lines.insert(ln - 1, guard_block)
     patched_code = "\n".join(lines)
 
     if dead_lines:
@@ -64,12 +77,17 @@ def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
         pruned_tree = DeadBranchEliminator(dead_lines).visit(patched_tree)
         ast.fix_missing_locations(pruned_tree)
         patched_code = ast.unparse(pruned_tree)
+        if ensures_headers:
+            existing_headers = set(_extract_ensures_headers(patched_code))
+            missing_headers = [h for h in ensures_headers if h not in existing_headers]
+            if missing_headers:
+                patched_code = "\n".join(missing_headers) + "\n" + patched_code
 
     return patched_code
 
 
 def _run_closed_loop_cegis(
-    initial_code: str, initial_vulns: List[Dict[str, Any]], max_iters: int = 3
+    initial_code: str, initial_vulns: List[Dict[str, Any]], max_iters: int = 4
 ) -> Tuple[str, bool, int]:
     current_code = initial_code
     current_vulns = initial_vulns
@@ -95,7 +113,6 @@ def _run_closed_loop_cegis(
         current_vulns = recheck_data.get("proven_vulnerabilities", [])
 
     return current_code, False, max_iters
-
 def generate_issue_report(title: str, body: str) -> str:
     full_text = f"{title}\n{body}".lower()
     es_markers = [
@@ -114,13 +131,21 @@ def generate_issue_report(title: str, body: str) -> str:
         )
 
     code = match.group(1).strip("\n")
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return (
+            f"❌ **Error de Sintaxis en Python (Línea {exc.lineno}):** `{exc.msg}`. Corrige la sintaxis para ejecutar la verificación formal."
+            if is_es else
+            f"❌ **Python SyntaxError (Line {exc.lineno}):** `{exc.msg}`. Fix syntax errors before formal verification."
+        )
+
     with open("candidate.py", "w", encoding="utf-8") as f:
         f.write(code + "\n")
 
-    tree = ast.parse(code)
     funcs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
     branches = sum(1 for n in ast.walk(tree) if isinstance(n, ast.If))
-    contracts = code.count("@ensures")
+    contracts = len(re.findall(r"@ensures\b", code))
     asserts = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Assert))
 
     t0 = time.perf_counter()
@@ -153,6 +178,7 @@ def generate_issue_report(title: str, body: str) -> str:
         )
 
     vulns = data.get("proven_vulnerabilities", [])
+    unsupported = [v for v in vulns if "UnsupportedConstruct" in v.get("bug_type", "")]
     patched_code, reverified, iterations = _run_closed_loop_cegis(code, vulns)
 
     func_label = funcs[0] if funcs else "func"
@@ -182,10 +208,15 @@ def generate_issue_report(title: str, body: str) -> str:
             f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
             for b in vulns
         )
+        unsupported_note = ""
+        if unsupported:
+            items = ", ".join(f"línea {u['line_number']} (`{u['counterexample'].get('construct', '')}`)" for u in unsupported)
+            unsupported_note = f"\n> ⚠️ **Limitación Simbólica:** Se detectaron constructos dinámicos no traducibles en {items}; esas rutas requieren revisión manual.\n"
+
         recheck_badge = (
             f"✅ **RE-VERIFICACIÓN Z3 EXITOSA (`UNSAT` de bugs tras {iterations} iteración(es)):** El código parcheado fue re-analizado por Z3 y demostrado 100% seguro."
             if reverified else
-            "⚠️ **Atención:** Se requiere revisión manual (contiene constructos complejos o restricciones acopladas)."
+            "⚠️ **Atención:** Se requiere revisión manual (contiene constructos no soportados o restricciones acopladas)."
         )
         return (
             "### 🚨 Reporte de Auditoría Formal AXIOMA — VULNERABILIDADES DEMOSTRADAS\n\n"
@@ -193,7 +224,8 @@ def generate_issue_report(title: str, body: str) -> str:
             f"**Tiempo de Resolución:** `{elapsed_ms} ms` | **Rutas analizadas:** `{branches}`\n\n"
             "| Función | Línea | Vulnerabilidad Demostrada | Estado Completo del Contraejemplo (Variables + Locales) |\n"
             "| :--- | :---: | :--- | :--- |\n"
-            f"{rows}\n\n"
+            f"{rows}\n"
+            f"{unsupported_note}\n"
             "#### 🗺️ Grafo de Ejecución Simbólica (CFG)\n"
             f"{mermaid_cfg}\n\n"
             "#### 🔁 Síntesis Autoreparable en Bucle Cerrado (Closed-Loop CEGIS)\n"
@@ -208,10 +240,15 @@ def generate_issue_report(title: str, body: str) -> str:
         f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
         for b in vulns
     )
+    unsupported_note = ""
+    if unsupported:
+        items = ", ".join(f"line {u['line_number']} (`{u['counterexample'].get('construct', '')}`)" for u in unsupported)
+        unsupported_note = f"\n> ⚠️ **Symbolic Scope Notice:** Dynamic constructs detected at {items}; those paths require manual review.\n"
+
     recheck_badge = (
         f"✅ **Z3 RE-VERIFICATION PASSED (`UNSAT` on all bugs after {iterations} iteration(s)):** Patched code was re-analyzed by Z3 and formally proven safe."
         if reverified else
-        "⚠️ **Notice:** Manual review required (contains complex constructs or coupled constraints)."
+        "⚠️ **Notice:** Manual review required (contains unsupported constructs or coupled constraints)."
     )
     return (
         "### 🚨 AXIOMA Formal Audit Report — VULNERABILITIES PROVEN\n\n"
@@ -219,7 +256,8 @@ def generate_issue_report(title: str, body: str) -> str:
         f"**Solver Latency:** `{elapsed_ms} ms` | **Paths Explored:** `{branches}`\n\n"
         "| Function | Line | Proven Vulnerability | Full Symbolic Counterexample State |\n"
         "| :--- | :---: | :--- | :--- |\n"
-        f"{rows}\n\n"
+        f"{rows}\n"
+        f"{unsupported_note}\n"
         "#### 🔁 Closed-Loop Self-Healing Synthesis\n"
         f"{recheck_badge}\n\n"
         "```python\n"
