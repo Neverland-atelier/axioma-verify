@@ -126,13 +126,9 @@ class SymbolicSolver:
                     state[local_name] = self._eval_z3_scalar(model, evaluated)
         return state
 
-    def _safe_fallback_return(self, postconditions: List[str]) -> str:
-        """Determines a safe fallback action if `return 0` would violate active postconditions."""
-        for c in postconditions:
-            clean = c.replace(" ", "")
-            if "result>0" in clean or "0<result" in clean:
-                return 'raise ValueError("Invalid parameters: postcondition result > 0 violated")'
-        return "return 0"
+    def _safe_fallback_return(self, postconditions: List[str], reason: str = "Contract or domain violation") -> str:
+        """Generates explicit fail-fast exceptions so runtime errors are never silently masked as 0."""
+        return f'raise ValueError("{reason}")'
 
     def _reduce_contract_guard(
         self,
@@ -142,7 +138,7 @@ class SymbolicSolver:
     ) -> str:
         """Synthesizes clean, sound Python guards that satisfy all active postconditions."""
         c = contract_str.strip()
-        fallback = self._safe_fallback_return(postconditions)
+        fallback = self._safe_fallback_return(postconditions, f"Postcondition violated: {contract_str}")
 
         if c == "result >= 0":
             return f"if {return_code} < 0:\n    {fallback}"
@@ -193,14 +189,13 @@ class SymbolicSolver:
         if self.solver.check() == z3.sat:
             ce = self._extract_full_state(env)
             self.solver.pop()
-            fallback = self._safe_fallback_return(postconditions or [])
             return VerificationBug(
                 function_name=function_name,
                 line_number=line_number,
                 bug_type="ZeroDivisionError (Proven)",
                 description=f"Input state forces `{divisor_code} == 0` at line {line_number}.",
                 counterexample=ce,
-                suggested_fix=f"if {divisor_code} == 0:\n    {fallback}",
+                suggested_fix=f'if {divisor_code} == 0:\n    raise ValueError("Division by zero: {divisor_code} == 0")',
             )
         self.solver.pop()
         return None
@@ -229,14 +224,13 @@ class SymbolicSolver:
         if self.solver.check() == z3.sat:
             ce = self._extract_full_state(env)
             self.solver.pop()
-            fallback = self._safe_fallback_return(postconditions or [])
             return VerificationBug(
                 function_name=function_name,
                 line_number=line_number,
                 bug_type="IndexError (Proven)",
                 description=f"Index `{index_code}` out of bounds for `{list_name}` at line {line_number}.",
                 counterexample=ce,
-                suggested_fix=f"if {index_code} < -len({list_name}) or {index_code} >= len({list_name}):\n    {fallback}",
+                suggested_fix=f'if {index_code} < 0 or {index_code} >= len({list_name}):\n    raise IndexError("Index out of bounds: {index_code}")',
             )
         self.solver.pop()
         return None

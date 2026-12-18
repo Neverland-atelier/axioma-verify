@@ -42,7 +42,44 @@ def _run_axioma_cli(file_path: str) -> Dict[str, Any]:
 
 
 def _extract_ensures_headers(code: str) -> List[str]:
-    return [line.strip() for line in code.splitlines() if re.match(r"^\s*#\s*@ensures\b", line)]
+    return [line.strip() for line in code.splitlines() if re.match(r"^\s*#\s*@(?:ensures|requires)\b", line)]
+
+def _inject_runtime_preconditions(code: str) -> str:
+    """Injects runtime `if not (<req>): raise ValueError(...)` guards at function entry for @requires contracts."""
+    tree = ast.parse(code)
+    lines = code.splitlines()
+    for node in sorted(ast.walk(tree), key=lambda n: getattr(n, "lineno", 0), reverse=True):
+        if not isinstance(node, ast.FunctionDef) or not node.body:
+            continue
+        reqs: List[str] = []
+        for dec in node.decorator_list:
+            if (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Name)
+                and dec.func.id == "requires"
+                and dec.args
+                and isinstance(dec.args[0], ast.Constant)
+                and isinstance(dec.args[0].value, str)
+            ):
+                reqs.append(dec.args[0].value)
+        start = max(0, node.lineno - 6)
+        for idx in range(start, node.lineno):
+            m = re.match(r"^\s*#\s*@requires\s*:?\s*(.+)", lines[idx])
+            if m and m.group(1).strip() not in reqs:
+                reqs.append(m.group(1).strip())
+        if reqs:
+            first_stmt_line = node.body[0].lineno
+            indent = len(lines[first_stmt_line - 1]) - len(lines[first_stmt_line - 1].lstrip())
+            pad = " " * indent
+            existing_top = "\n".join(lines[first_stmt_line - 1 : min(len(lines), first_stmt_line + len(reqs) * 2)])
+            guards = []
+            for req in reqs:
+                cond_line = f"if not ({req}):"
+                if cond_line not in existing_top:
+                    guards.append(f'{cond_line}\n    raise ValueError("Precondition failed: {req}")')
+            if guards:
+                lines.insert(first_stmt_line - 1, textwrap.indent("\n".join(guards), pad))
+    return "\n".join(lines)
 
 
 def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
@@ -187,6 +224,7 @@ def generate_issue_report(title: str, body: str) -> str:
     vulns = data.get("proven_vulnerabilities", [])
     unsupported = [v for v in vulns if "UnsupportedConstruct" in v.get("bug_type", "")]
     patched_code, reverified, iterations = _run_closed_loop_cegis(code, vulns)
+    patched_code = _inject_runtime_preconditions(patched_code)
 
     func_label = funcs[0] if funcs else "func"
     first_line = vulns[0]["line_number"] if vulns else 1
