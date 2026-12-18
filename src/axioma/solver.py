@@ -16,19 +16,41 @@ class VerificationBug:
         return asdict(self)
 
 
+@dataclass
+class SymbolicList:
+    """Represents a symbolic Python list backed by a Z3 Array and a non-negative length."""
+    name: str
+    array: z3.ArrayRef
+    length: z3.ArithRef
+
+
 def python_floordiv(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
     """Exact Python floor division semantics (rounds toward -infinity) in Z3."""
+    if z3.is_real(a) or z3.is_real(b):
+        ra = z3.ToReal(a) if z3.is_int(a) else a
+        rb = z3.ToReal(b) if z3.is_int(b) else b
+        return z3.ToInt(ra / rb)
     q = a / b
     r = a % b
-    # In Z3, r >= 0 always. In Python, if b < 0 and r != 0, floor(a/b) = trunc(a/b) - 1
-    # Since Z3's a/b is floor when b > 0 and ceil when b < 0:
     return z3.If(z3.And(b < 0, r != 0), q - 1, q)
 
 
 def python_mod(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
     """Exact Python modulo semantics (remainder has same sign as divisor b) in Z3."""
+    if z3.is_real(a) or z3.is_real(b):
+        ra = z3.ToReal(a) if z3.is_int(a) else a
+        rb = z3.ToReal(b) if z3.is_int(b) else b
+        q = z3.ToReal(z3.ToInt(ra / rb))
+        return ra - q * rb
     r = a % b
     return z3.If(z3.And(b < 0, r != 0), r + b, r)
+
+
+def python_truediv(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
+    """Exact Python `/` real division semantics in Z3."""
+    ra = z3.ToReal(a) if z3.is_int(a) else a
+    rb = z3.ToReal(b) if z3.is_int(b) else b
+    return ra / rb
 
 
 class SymbolicSolver:
@@ -38,10 +60,16 @@ class SymbolicSolver:
         self.solver = z3.Solver()
         self.variables: Dict[str, z3.ExprRef] = {}
         self.bool_vars: set[str] = set()
+        self.list_vars: Dict[str, SymbolicList] = {}
 
     def declare_int(self, name: str) -> z3.ArithRef:
         if name not in self.variables:
             self.variables[name] = z3.Int(name)
+        return self.variables[name]  # type: ignore[return-value]
+
+    def declare_real(self, name: str) -> z3.ArithRef:
+        if name not in self.variables:
+            self.variables[name] = z3.Real(name)
         return self.variables[name]  # type: ignore[return-value]
 
     def declare_bool(self, name: str) -> z3.BoolRef:
@@ -50,26 +78,52 @@ class SymbolicSolver:
             self.bool_vars.add(name)
         return self.variables[name]  # type: ignore[return-value]
 
-    def _extract_full_state(self, env: Optional[Dict[str, z3.ExprRef]] = None) -> Dict[str, Any]:
+    def declare_list(self, name: str, initial_elems: Optional[List[z3.ArithRef]] = None) -> SymbolicList:
+        arr = z3.Array(f"{name}_arr", z3.IntSort(), z3.IntSort())
+        if initial_elems is not None:
+            for idx, elem in enumerate(initial_elems):
+                arr = z3.Store(arr, z3.IntVal(idx), elem)
+            length = z3.IntVal(len(initial_elems))
+        else:
+            length = z3.Int(f"{name}_len")
+            self.variables[f"len({name})"] = length
+        slist = SymbolicList(name=name, array=arr, length=length)
+        self.list_vars[name] = slist
+        return slist
+
+    def _eval_z3_scalar(self, model: z3.ModelRef, val: z3.ExprRef, is_bool_hint: bool = False) -> Any:
+        if is_bool_hint or z3.is_bool(val):
+            return z3.is_true(val)
+        if z3.is_int_value(val):
+            return val.as_long()
+        if z3.is_rational_value(val):
+            num = val.numerator_as_long()
+            den = val.denominator_as_long()
+            return num / den if den != 1 else num
+        return str(val)
+
+    def _extract_full_state(self, env: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         model = self.solver.model()
         state: Dict[str, Any] = {}
         for name, var in self.variables.items():
             val = model.eval(var, model_completion=True)
-            if name in self.bool_vars or z3.is_bool(val):
-                state[name] = z3.is_true(val)
-            elif z3.is_int_value(val):
-                state[name] = val.as_long()
-            else:
-                state[name] = str(val)
+            state[name] = self._eval_z3_scalar(model, val, name in self.bool_vars)
+
+        for list_name, slist in self.list_vars.items():
+            len_val = model.eval(slist.length, model_completion=True)
+            if z3.is_int_value(len_val):
+                n = max(0, min(len_val.as_long(), 8))
+                elems = []
+                for i in range(n):
+                    elem_val = model.eval(z3.Select(slist.array, z3.IntVal(i)), model_completion=True)
+                    elems.append(self._eval_z3_scalar(model, elem_val))
+                state[list_name] = elems
 
         if env:
             for local_name, expr in env.items():
-                if local_name not in state and local_name != "result":
+                if local_name not in state and local_name != "result" and isinstance(expr, z3.ExprRef):
                     evaluated = model.eval(expr, model_completion=True)
-                    if z3.is_bool(evaluated):
-                        state[local_name] = z3.is_true(evaluated)
-                    elif z3.is_int_value(evaluated):
-                        state[local_name] = evaluated.as_long()
+                    state[local_name] = self._eval_z3_scalar(model, evaluated)
         return state
 
     def _safe_fallback_return(self, postconditions: List[str]) -> str:
@@ -128,7 +182,7 @@ class SymbolicSolver:
         path_conditions: List[z3.BoolRef],
         divisor_expr: z3.ArithRef,
         divisor_code: str = "divisor",
-        env: Optional[Dict[str, z3.ExprRef]] = None,
+        env: Optional[Dict[str, Any]] = None,
         postconditions: Optional[List[str]] = None,
     ) -> Optional[VerificationBug]:
         self.solver.push()
@@ -151,6 +205,42 @@ class SymbolicSolver:
         self.solver.pop()
         return None
 
+    def check_index_bounds(
+        self,
+        function_name: str,
+        line_number: int,
+        path_conditions: List[z3.BoolRef],
+        safety_assumptions: List[z3.BoolRef],
+        list_name: str,
+        length_expr: z3.ArithRef,
+        index_expr: z3.ArithRef,
+        index_code: str,
+        env: Optional[Dict[str, Any]] = None,
+        postconditions: Optional[List[str]] = None,
+    ) -> Optional[VerificationBug]:
+        """Proves whether list indexing `list_name[index_code]` can trigger an IndexError."""
+        self.solver.push()
+        for cond in path_conditions:
+            self.solver.add(cond)
+        for safe_cond in safety_assumptions:
+            self.solver.add(safe_cond)
+        self.solver.add(z3.Or(index_expr < -length_expr, index_expr >= length_expr))
+
+        if self.solver.check() == z3.sat:
+            ce = self._extract_full_state(env)
+            self.solver.pop()
+            fallback = self._safe_fallback_return(postconditions or [])
+            return VerificationBug(
+                function_name=function_name,
+                line_number=line_number,
+                bug_type="IndexError (Proven)",
+                description=f"Index `{index_code}` out of bounds for `{list_name}` at line {line_number}.",
+                counterexample=ce,
+                suggested_fix=f"if {index_code} < -len({list_name}) or {index_code} >= len({list_name}):\n    {fallback}",
+            )
+        self.solver.pop()
+        return None
+
     def check_assertion(
         self,
         function_name: str,
@@ -159,7 +249,7 @@ class SymbolicSolver:
         safety_assumptions: List[z3.BoolRef],
         assertion_expr: z3.BoolRef,
         assertion_code: str,
-        env: Optional[Dict[str, z3.ExprRef]] = None,
+        env: Optional[Dict[str, Any]] = None,
     ) -> Optional[VerificationBug]:
         """Verifies that an `assert` statement holds under all reachable path conditions."""
         self.solver.push()
@@ -178,7 +268,7 @@ class SymbolicSolver:
                 bug_type="AssertionError (Proven)",
                 description=f"Assertion `{assertion_code}` fails at line {line_number}.",
                 counterexample=ce,
-                suggested_fix=f"if not ({assertion_code}):\n    raise ValueError(\"Assertion failed: {assertion_code}\")",
+                suggested_fix=f'if not ({assertion_code}):\n    raise ValueError("Assertion failed: {assertion_code}")',
             )
         self.solver.pop()
         return None
@@ -192,7 +282,7 @@ class SymbolicSolver:
         postcondition: z3.BoolRef,
         contract_str: str,
         return_code: str = "result",
-        env: Optional[Dict[str, z3.ExprRef]] = None,
+        env: Optional[Dict[str, Any]] = None,
         all_postconditions: Optional[List[str]] = None,
     ) -> Optional[VerificationBug]:
         """Isolates postcondition proof and synthesizes sound guards."""
