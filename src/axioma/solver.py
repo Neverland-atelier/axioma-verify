@@ -130,19 +130,28 @@ class SymbolicSolver:
         """Generates explicit fail-fast exceptions so runtime errors are never silently masked as 0."""
         return f'raise ValueError("{reason}")'
 
+    def _infer_missing_requires(self, counterexample: Dict[str, Any], contract_str: str) -> Optional[str]:
+        """Infers candidate @requires preconditions from counterexample inputs without masking data."""
+        if ">= 0" not in contract_str and "> 0" not in contract_str:
+            return None
+        op = ">=" if ">= 0" in contract_str else ">"
+        inferred: List[str] = []
+        for k, v in counterexample.items():
+            if k.startswith("len(") or k == "result":
+                continue
+            if isinstance(v, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) and (x < 0 if op == ">=" else x <= 0) for x in v):
+                inferred.append(f"all(x {op} 0 for x in {k})")
+            elif isinstance(v, (int, float)) and not isinstance(v, bool) and (v < 0 if op == ">=" else v <= 0):
+                inferred.append(f"{k} {op} 0")
+        return " and ".join(inferred) if inferred else None
+
     def _reduce_contract_guard(
         self,
         contract_str: str,
         return_code: str,
         postconditions: List[str],
     ) -> str:
-        """Synthesizes semantic repairs (e.g., max(0, expr)) for bound contracts or fail-fast guards."""
-        c = contract_str.strip()
-        if c == "result >= 0":
-            return f"return max(0, {return_code})"
-        if c == "result > 0":
-            return f"return max(1, {return_code})"
-
+        """Synthesizes fail-fast guards without silently clamping or masking invalid domain data."""
         fallback = self._safe_fallback_return(postconditions, f"Postcondition violated: {contract_str}")
         guard_expr = contract_str.replace("result", f"({return_code})")
         return f"if not ({guard_expr}):\n    {fallback}"
@@ -229,7 +238,7 @@ class SymbolicSolver:
                 bug_type="IndexError (Proven)",
                 description=f"Index `{index_code}` out of bounds for `{list_name}` at line {line_number}.",
                 counterexample=ce,
-                suggested_fix=f'if {index_code} < 0 or {index_code} >= len({list_name}):\n    raise IndexError("Index out of bounds: {index_code}")',
+                suggested_fix=f'if not (-len({list_name}) <= {index_code} < len({list_name})):\n    raise IndexError("Index out of bounds: {index_code}")',
             )
         self.solver.pop()
         return None
@@ -292,11 +301,13 @@ class SymbolicSolver:
             clean_fix = self._reduce_contract_guard(
                 contract_str, return_code, all_postconditions or [contract_str]
             )
+            inferred_req = self._infer_missing_requires(ce, contract_str)
+            req_hint = f" Suggested contract: `# @requires: {inferred_req}`." if inferred_req else ""
             return VerificationBug(
                 function_name=function_name,
                 line_number=line_number,
                 bug_type="ContractViolation (Proven)",
-                description=f"Return expression `{return_code}` violates `@ensures(\"{contract_str}\")`.",
+                description=f"Return expression `{return_code}` violates `@ensures(\"{contract_str}\")`.{req_hint}",
                 counterexample=ce,
                 suggested_fix=clean_fix,
             )

@@ -330,10 +330,21 @@ def generate_issue_report(title: str, body: str) -> str:
             f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
             for b in vulns
         )
-        unsupported_note = ""
+        inferred_contracts = []
+        for b in vulns:
+            desc = b.get("description", "")
+            if "Suggested contract:" in desc:
+                hint = desc.split("Suggested contract:", 1)[1].strip().rstrip(".")
+                if hint not in inferred_contracts:
+                    inferred_contracts.append(hint)
+        contract_note = ""
+        if inferred_contracts:
+            joined = ", ".join(inferred_contracts)
+            contract_note = f"\n> 💡 **Contratos Inferidos (`@requires`):** Para rechazar datos inválidos en la entrada sin alterar la lógica de negocio, considera añadir {joined}.\n"
+        unsupported_note = contract_note
         if unsupported:
             items = ", ".join(f"línea {u['line_number']} (`{u['counterexample'].get('construct', '')}`)" for u in unsupported)
-            unsupported_note = f"\n> ⚠️ **Limitación Simbólica:** Se detectaron constructos dinámicos no traducibles en {items}; esas rutas requieren revisión manual.\n"
+            unsupported_note = f"\n> ⚠️ **Limitación Simbólica:** Se detectaron constructos dinámicos no traducibles en {items}; esas rutas requieren revisión manual.\n" + contract_note
 
         recheck_badge = (
             f"✅ **RE-VERIFICACIÓN Z3 EXITOSA (`UNSAT` de bugs tras {iterations} iteración(es)):** El código parcheado fue re-analizado por Z3 y demostrado 100% seguro."
@@ -368,10 +379,21 @@ def generate_issue_report(title: str, body: str) -> str:
         f"| `{b['function_name']}` | `{b['line_number']}` | **{b['bug_type']}** | `{b['counterexample']}` |"
         for b in vulns
     )
-    unsupported_note = ""
+    inferred_contracts = []
+    for b in vulns:
+        desc = b.get("description", "")
+        if "Suggested contract:" in desc:
+            hint = desc.split("Suggested contract:", 1)[1].strip().rstrip(".")
+            if hint not in inferred_contracts:
+                inferred_contracts.append(hint)
+    contract_note = ""
+    if inferred_contracts:
+        joined = ", ".join(inferred_contracts)
+        contract_note = f"\n> 💡 **Inferred Preconditions (`@requires`):** To reject invalid inputs at the boundary without masking domain logic, consider adding {joined}.\n"
+    unsupported_note = contract_note
     if unsupported:
         items = ", ".join(f"line {u['line_number']} (`{u['counterexample'].get('construct', '')}`)" for u in unsupported)
-        unsupported_note = f"\n> ⚠️ **Symbolic Scope Notice:** Dynamic constructs detected at {items}; those paths require manual review.\n"
+        unsupported_note = f"\n> ⚠️ **Symbolic Scope Notice:** Dynamic constructs detected at {items}; those paths require manual review.\n" + contract_note
 
     recheck_badge = (
         f"✅ **Z3 RE-VERIFICATION PASSED (`UNSAT` on all bugs after {iterations} iteration(s)):** Patched code was re-analyzed by Z3 and formally proven safe."

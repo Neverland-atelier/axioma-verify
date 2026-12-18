@@ -103,3 +103,37 @@ def demo(x: int) -> int:
     assert "5000" not in patched
     assert "2000" not in patched
     assert "y = x + 10" in patched
+
+
+def test_negative_python_indexing_preserved_and_no_silent_clamping():
+    from axioma.analyzer import SymbolicAnalyzer
+    from axioma.issue_reporter import _apply_cegis_patch
+
+    code = """
+# @ensures: result >= 0
+def procesar_lote_inventario(items: list[int], idx: int) -> int:
+    val = items[idx]
+    return val
+"""
+    analyzer = SymbolicAnalyzer()
+    bugs = analyzer.analyze_source(code)
+    bug_dicts = [b.to_dict() for b in bugs]
+
+    assert any(b["bug_type"] == "IndexError (Proven)" for b in bug_dicts)
+    contract_bugs = [b for b in bug_dicts if b["bug_type"] == "ContractViolation (Proven)"]
+    assert contract_bugs
+    assert "Suggested contract:" in contract_bugs[0]["description"]
+
+    patched = _apply_cegis_patch(code, bug_dicts)
+    assert "-len(items) <= idx < len(items)" in patched
+    assert "max(0," not in patched
+    assert "raise ValueError" in patched
+
+    ns = {}
+    exec(patched, ns)
+    assert ns["procesar_lote_inventario"]([10, 25], -1) == 25
+    try:
+        ns["procesar_lote_inventario"]([-9], 0)
+        assert False, "Debió lanzar ValueError ante dato negativo"
+    except ValueError:
+        pass
