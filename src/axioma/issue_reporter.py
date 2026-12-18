@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 
 class DeadBranchEliminator(ast.NodeTransformer):
-    """AST pass that physically prunes proven UNSAT conditional branches."""
+    """AST pass that physically prunes proven UNSAT conditional branches without leaving empty blocks."""
 
     def __init__(self, dead_lines: Set[int]) -> None:
         self.dead_lines = dead_lines
@@ -19,6 +19,13 @@ class DeadBranchEliminator(ast.NodeTransformer):
         self.generic_visit(node)
         if node.lineno in self.dead_lines:
             return node.orelse if node.orelse else None
+        if not node.body:
+            if node.orelse:
+                node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)
+                node.body = node.orelse
+                node.orelse = []
+                return node
+            return None
         return node
 
 
