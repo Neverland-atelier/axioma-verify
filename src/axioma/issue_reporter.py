@@ -255,7 +255,7 @@ def generate_issue_report(title: str, body: str) -> str:
         f.write(code + "\n")
 
     funcs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
-    branches = sum(1 for n in ast.walk(tree) if isinstance(n, ast.If))
+    branches = sum(1 for n in ast.walk(tree) if isinstance(n, ast.If)) + (1 if funcs else 0)
     contracts = len(re.findall(r"@(?:ensures|requires)\b", code))
     asserts = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Assert))
 

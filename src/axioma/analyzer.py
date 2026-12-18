@@ -25,6 +25,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
         self.path_conditions: List[z3.BoolRef] = []
         self.safety_assumptions: List[z3.BoolRef] = []
         self.current_function: str = "<module>"
+        self.current_params: List[str] = []
+        self.local_exprs: Dict[str, str] = {}
         self.postconditions: List[str] = []
         self.preconditions: List[str] = []
         self._source_lines: List[str] = []
@@ -85,6 +87,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self.current_function = node.name
+        self.current_params = [arg.arg for arg in node.args.args]
+        self.local_exprs = {}
         self.symbolic_solver = SymbolicSolver()
         self.env = {}
         self.path_conditions = []
@@ -213,7 +217,9 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                     for var_name, val in evaluated_pairs:
                         self.env[var_name] = val
                     return
-            if self._assign_target(target, node.value, node.lineno):
+            if isinstance(target, ast.Name) and target.id not in self.current_params:
+                self.local_exprs[target.id] = ast.unparse(node.value)
+        if self._assign_target(target, node.value, node.lineno):
                 return
         self._report_unsupported(node, ast.unparse(node))
 
@@ -418,6 +424,8 @@ class SymbolicAnalyzer(ast.NodeVisitor):
                     return_code=ret_code,
                     env=self.env,
                     all_postconditions=self.postconditions,
+                        param_names=self.current_params,
+                        local_exprs=self.local_exprs,
                 )
                 if bug:
                     self.bugs.append(bug)

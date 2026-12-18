@@ -137,3 +137,24 @@ def procesar_lote_inventario(items: list[int], idx: int) -> int:
         assert False, "Debió lanzar ValueError ante dato negativo"
     except ValueError:
         pass
+
+
+def test_inferred_requires_excludes_local_variables():
+    from axioma.analyzer import SymbolicAnalyzer
+
+    code = """
+# @ensures: result >= 0
+def liquidar_rendimiento_periodo(retornos: list[int], idx: int, comision: int) -> int:
+    bruto = retornos[idx]
+    neto = bruto - comision
+    return neto
+"""
+    bugs = [b.to_dict() for b in SymbolicAnalyzer().analyze_source(code)]
+    contract_bugs = [b for b in bugs if b["bug_type"] == "ContractViolation (Proven)"]
+    assert contract_bugs
+    desc = contract_bugs[0]["description"]
+    assert "Suggested contract:" in desc
+    suggested = desc.split("Suggested contract:")[1]
+    assert "bruto" not in suggested
+    assert "neto" not in suggested
+    assert ("retornos[idx]" in suggested or "all(x >= 0 for x in retornos)" in suggested)

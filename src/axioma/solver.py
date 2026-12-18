@@ -1,3 +1,4 @@
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional
 import z3
@@ -130,20 +131,53 @@ class SymbolicSolver:
         """Generates explicit fail-fast exceptions so runtime errors are never silently masked as 0."""
         return f'raise ValueError("{reason}")'
 
-    def _infer_missing_requires(self, counterexample: Dict[str, Any], contract_str: str) -> Optional[str]:
-        """Infers candidate @requires preconditions from counterexample inputs without masking data."""
+    def _expand_to_params(self, expr_code: str, local_exprs: Optional[Dict[str, str]]) -> str:
+        if not local_exprs:
+            return expr_code
+        expanded = expr_code
+        for _ in range(5):
+            changed = False
+            for var, rhs in local_exprs.items():
+                new_exp = re.sub(rf"\b{re.escape(var)}\b", f"({rhs})", expanded)
+                if new_exp != expanded:
+                    expanded = new_exp
+                    changed = True
+            if not changed:
+                break
+        if expanded.startswith("(") and expanded.endswith(")"):
+            expanded = expanded[1:-1]
+        return expanded
+
+    def _infer_missing_requires(
+        self,
+        counterexample: Dict[str, Any],
+        contract_str: str,
+        param_names: Optional[List[str]] = None,
+        return_code: str = "result",
+        local_exprs: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
+        """Infers candidate @requires preconditions strictly over function parameters."""
         if ">= 0" not in contract_str and "> 0" not in contract_str:
             return None
         op = ">=" if ">= 0" in contract_str else ">"
+        allowed = set(param_names) if param_names is not None else None
         inferred: List[str] = []
         for k, v in counterexample.items():
             if k.startswith("len(") or k == "result":
+                continue
+            if allowed is not None and k not in allowed:
                 continue
             if isinstance(v, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) and (x < 0 if op == ">=" else x <= 0) for x in v):
                 inferred.append(f"all(x {op} 0 for x in {k})")
             elif isinstance(v, (int, float)) and not isinstance(v, bool) and (v < 0 if op == ">=" else v <= 0):
                 inferred.append(f"{k} {op} 0")
-        return " and ".join(inferred) if inferred else None
+        if inferred:
+            return " and ".join(inferred)
+        if return_code and return_code != "result":
+            param_expr = self._expand_to_params(return_code, local_exprs)
+            if param_expr and param_expr != "result":
+                return contract_str.replace("result", param_expr)
+        return None
 
     def _reduce_contract_guard(
         self,
@@ -286,6 +320,8 @@ class SymbolicSolver:
         return_code: str = "result",
         env: Optional[Dict[str, Any]] = None,
         all_postconditions: Optional[List[str]] = None,
+        param_names: Optional[List[str]] = None,
+        local_exprs: Optional[Dict[str, str]] = None,
     ) -> Optional[VerificationBug]:
         """Isolates postcondition proof and synthesizes sound guards."""
         self.solver.push()
@@ -301,7 +337,7 @@ class SymbolicSolver:
             clean_fix = self._reduce_contract_guard(
                 contract_str, return_code, all_postconditions or [contract_str]
             )
-            inferred_req = self._infer_missing_requires(ce, contract_str)
+            inferred_req = self._infer_missing_requires(ce, contract_str, param_names, return_code, local_exprs)
             req_hint = f" Suggested contract: `# @requires: {inferred_req}`." if inferred_req else ""
             return VerificationBug(
                 function_name=function_name,
