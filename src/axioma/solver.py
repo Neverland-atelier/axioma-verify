@@ -171,12 +171,18 @@ class SymbolicSolver:
                 inferred.append(f"all(x {op} 0 for x in {k})")
             elif isinstance(v, (int, float)) and not isinstance(v, bool) and (v < 0 if op == ">=" else v <= 0):
                 inferred.append(f"{k} {op} 0")
-        if inferred:
-            return " and ".join(inferred)
+        relational_req = None
         if return_code and return_code != "result":
             param_expr = self._expand_to_params(return_code, local_exprs)
             if param_expr and param_expr != "result":
-                return contract_str.replace("result", param_expr)
+                relational_req = contract_str.replace("result", param_expr)
+        if relational_req:
+            for item in inferred:
+                if item not in relational_req and "all(" in item:
+                    return f"{item} and {relational_req}"
+            return relational_req
+        if inferred:
+            return " and ".join(inferred)
         return None
 
     def _reduce_contract_guard(
