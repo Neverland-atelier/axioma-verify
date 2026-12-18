@@ -102,17 +102,10 @@ def _apply_cegis_patch(code: str, vulns: List[Dict[str, Any]]) -> str:
             pad = " " * indent
             prev_block = "\n".join(lines[max(0, ln - 4) : ln - 1])
 
-            if stripped.startswith("return ") and any("ContractViolation" in b.get("bug_type", "") for b in by_line[ln]):
-                ret_expr_str = stripped[len("return "):].strip()
-                if any(op in ret_expr_str for op in (" + ", " - ", " * ", " // ", " / ", " % ")) and "_axioma_res" not in prev_block:
-                    tmp_var = "_axioma_res"
-                    rewritten_guards = []
-                    for b in by_line[ln]:
-                        fix = b["suggested_fix"].replace(ret_expr_str, tmp_var)
-                        if fix.splitlines()[0].strip() not in prev_block:
-                            rewritten_guards.append(fix)
-                    block = f"{tmp_var} = {ret_expr_str}\n" + "\n".join(rewritten_guards) + f"\nreturn {tmp_var}"
-                    lines[ln - 1] = textwrap.indent(block, pad)
+            if stripped.startswith("return "):
+                direct_returns = [b["suggested_fix"] for b in by_line[ln] if b["suggested_fix"].strip().startswith("return ")]
+                if direct_returns:
+                    lines[ln - 1] = textwrap.indent(direct_returns[0], pad)
                     continue
 
             deduped_fixes = []

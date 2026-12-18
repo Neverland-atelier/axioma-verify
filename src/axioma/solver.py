@@ -136,15 +136,14 @@ class SymbolicSolver:
         return_code: str,
         postconditions: List[str],
     ) -> str:
-        """Synthesizes clean, sound Python guards that satisfy all active postconditions."""
+        """Synthesizes semantic repairs (e.g., max(0, expr)) for bound contracts or fail-fast guards."""
         c = contract_str.strip()
-        fallback = self._safe_fallback_return(postconditions, f"Postcondition violated: {contract_str}")
-
         if c == "result >= 0":
-            return f"if {return_code} < 0:\n    {fallback}"
+            return f"return max(0, {return_code})"
         if c == "result > 0":
-            return f"if {return_code} <= 0:\n    {fallback}"
+            return f"return max(1, {return_code})"
 
+        fallback = self._safe_fallback_return(postconditions, f"Postcondition violated: {contract_str}")
         guard_expr = contract_str.replace("result", f"({return_code})")
         return f"if not ({guard_expr}):\n    {fallback}"
 
