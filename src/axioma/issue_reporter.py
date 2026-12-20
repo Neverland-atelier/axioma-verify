@@ -314,7 +314,6 @@ def generate_issue_report(title: str, body: str) -> str:
     vulns = data.get("proven_vulnerabilities", [])
     unsupported = [v for v in vulns if "UnsupportedConstruct" in v.get("bug_type", "")]
     patched_code, reverified, iterations = _run_closed_loop_cegis(code, vulns)
-    patched_code = _inject_runtime_preconditions(patched_code)
 
     label = "bug-proven" if reverified else "needs-manual-review"
     with open("axioma_label.txt", "w", encoding="utf-8") as lf:
@@ -391,7 +390,8 @@ def generate_issue_report(title: str, body: str) -> str:
             "##### 🔍 Diferencial Exacto del Parche (`diff`)\n"
             f"{fence}diff\n{diff_text}\n{fence}\n\n"
             "##### 🛡️ Código Completo Certificado\n"
-            f"{fence}python\n{patched_code}\n{fence}\n"
+            f"{fence}python\n{patched_code}\n{fence}\n\n"
+            "> **Nota de Diseño Formal:** AXIOMA sintetiza guardias *fail-fast* (`ValueError`) en lugar de enmascarar valores con `max(0, ...)` para evitar corrupción silenciosa de invariantes. Si tu regla de negocio exige saturación o clamping (ej. en pasarelas de pago), aplica `max(0, ...)` explícitamente tras validar el impacto contable.\n"
             f"{pytest_section}\n"
             "> *Generado y auto-verificado por el pipeline CEGIS de AXIOMA.*"
         )
@@ -438,7 +438,8 @@ def generate_issue_report(title: str, body: str) -> str:
         "##### 🔍 Exact Patch Diff\n"
         f"{fence}diff\n{diff_text}\n{fence}\n\n"
         "##### 🛡️ Full Certified Code\n"
-        f"{fence}python\n{patched_code}\n{fence}\n"
+        f"{fence}python\n{patched_code}\n{fence}\n\n"
+        "> **Formal Design Note:** AXIOMA synthesizes fail-fast guards (`ValueError`) rather than silently masking values with `max(0, ...)` to prevent domain invariant corruption. If your business logic explicitly permits clamping/saturation, apply `max(0, ...)` intentionally after reviewing accounting impact.\n"
         f"{pytest_section}\n"
         "> *Generated and self-verified via AXIOMA CEGIS Pipeline.*"
     )
